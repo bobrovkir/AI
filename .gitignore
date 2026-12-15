@@ -1,0 +1,16 @@
+# Secrets & environment
+.env
+*.env
+*.pem
+*.key
+*.age
+secrets/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+*.tmp

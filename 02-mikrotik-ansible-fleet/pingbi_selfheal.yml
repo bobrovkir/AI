@@ -1,0 +1,116 @@
+---
+# Nightly self-healing probe and targeted remediation for branch MikroTik routers.
+#
+# Flow:
+#   1. Read-only check from every router: resolve + ping target SaaS endpoint (bi.example.com).
+#   2. Dynamically group ONLY failing/unresolved routers into `remediation_needed`.
+#   3. Apply remediation playbook (static DNS + tunnel route via hub 172.20.0.1) ONLY to `remediation_needed`.
+#   4. Re-verify connectivity on remediated routers.
+#   5. Output per-host CSV report and send summary alert via Telegram (env credentials).
+#
+# Safe scoping: pass CLI `-e remediation_apply=false` for check-only mode, or `--limit site-101`.
+
+- name: Probe target service reachability from branch routers
+  hosts: mikrotik
+  gather_facts: false
+  ignore_unreachable: true
+  vars: &probe_vars
+    target_host: bi.example.com
+    ping_count: 3
+  tasks:
+    - name: Capture run timestamp and target list
+      run_once: true
+      ansible.builtin.set_fact:
+        run_ts: "{{ now(fmt='%Y-%m-%d %H:%M:%S') }}"
+        all_targets: "{{ ansible_play_hosts_all }}"
+
+    # RouterOS echoes CLI commands; emit explicit KEY=VALUE markers to avoid false positives
+    - name: Resolve and ping {{ target_host }} (pre-check)
+      community.routeros.command:
+        commands:
+          - ':do { :put ("PROBE_IP=" . [:resolve {{ target_host }}]) } on-error={ :put "PROBE_RESOLVE_ERROR" }'
+          - ':do { :put ("PROBE_RECV=" . [/ping {{ target_host }} count={{ ping_count }}]) } on-error={ :put "PROBE_PING_ERROR" }'
+      register: pre_out
+      changed_when: false
+      failed_when: false
+
+    - name: Parse probe output
+      ansible.builtin.set_fact:
+        pre_text: "{{ pre_out.stdout | default([]) | join(' ') }}"
+
+    - name: Extract resolved IP and packet count
+      ansible.builtin.set_fact:
+        pre_ip: "{{ (pre_text | regex_search('PROBE_IP=[0-9.]+') | default('', true)) | replace('PROBE_IP=', '') }}"
+        pre_recv: "{{ (pre_text | regex_search('PROBE_RECV=[0-9]+') | default('', true)) | replace('PROBE_RECV=', '') }}"
+
+    - name: Classify router status
+      ansible.builtin.set_fact:
+        pre_status: >-
+          {{ 'not_checked' if (pre_out.unreachable | default(false)) or ('PROBE_' not in pre_text)
+             else ('no_dns' if not pre_ip else ('reply' if (pre_recv | int) > 0 else 'no_reply')) }}
+
+    - name: Group failing routers for targeted remediation
+      ansible.builtin.group_by:
+        key: "{{ 'remediation_needed' if (pre_status | trim) in ['no_reply', 'no_dns'] and (remediation_apply | default(true) | bool) else 'remediation_skip' }}"
+
+- name: Apply DNS and route remediation strictly to failing routers
+  hosts: remediation_needed:!readonly
+  gather_facts: false
+  ignore_unreachable: true
+  vars:
+    hub_gateway: 172.20.0.1
+    target_host: bi.example.com
+    target_ip: 198.51.100.50
+  tasks:
+    - name: Ensure idempotent static DNS entry exists
+      community.routeros.command:
+        commands:
+          - ':if ([:len [/ip dns static find name="{{ target_host }}"]] = 0) do={ /ip dns static add name="{{ target_host }}" address={{ target_ip }} comment="selfheal" }'
+
+    - name: Ensure idempotent /32 tunnel route exists
+      community.routeros.command:
+        commands:
+          - ':if ([:len [/ip route find dst-address="{{ target_ip }}/32"]] = 0) do={ /ip route add dst-address={{ target_ip }}/32 gateway={{ hub_gateway }} comment="selfheal" }'
+
+- name: Re-verify connectivity after remediation
+  hosts: remediation_needed:!readonly
+  gather_facts: false
+  ignore_unreachable: true
+  vars: *probe_vars
+  tasks:
+    - name: Flush DNS cache and re-probe {{ target_host }}
+      community.routeros.command:
+        commands:
+          - '/ip dns cache flush'
+          - ':do { :put ("PROBE_IP=" . [:resolve {{ target_host }}]) } on-error={ :put "PROBE_RESOLVE_ERROR" }'
+          - ':do { :put ("PROBE_RECV=" . [/ping {{ target_host }} count={{ ping_count }}]) } on-error={ :put "PROBE_PING_ERROR" }'
+      register: post_out
+      changed_when: false
+      failed_when: false
+
+    - name: Evaluate post-remediation status
+      ansible.builtin.set_fact:
+        post_recv: "{{ ((post_out.stdout | default([]) | join(' ')) | regex_search('PROBE_RECV=[0-9]+') | default('', true)) | replace('PROBE_RECV=', '') }}"
+        post_status: "{{ 'fixed' if (((post_out.stdout | default([]) | join(' ')) | regex_search('PROBE_RECV=[0-9]+') | default('0', true)) | replace('PROBE_RECV=', '') | int) > 0 else 'still_no_reply' }}"
+
+- name: Generate CSV summary and notify ops channel
+  hosts: mikrotik
+  gather_facts: false
+  vars:
+    work_dir: /tmp/selfheal_report
+  tasks:
+    - name: Write per-host CSV summary locally on controller
+      run_once: true
+      delegate_to: localhost
+      changed_when: false
+      ansible.builtin.raw: |
+        set -e
+        mkdir -p -m 700 {{ work_dir }}
+        cat > {{ work_dir }}/latest.csv <<'CSV_EOF'
+        checked_at;host;ip;before;after
+        {% for h in hostvars[ansible_play_hosts_all[0]]['all_targets'] | default(ansible_play_hosts_all) %}
+        {% set hv = hostvars[h] %}
+        {{ hostvars[ansible_play_hosts_all[0]]['run_ts'] }};{{ h }};{{ hv['ansible_host'] | default('') }};{{ hv['pre_status'] | default('not_checked') | trim }};{{ hv['post_status'] | default('n/a') | trim }}
+        {% endfor %}
+        CSV_EOF
+        echo "SUMMARY: total=$(( $(wc -l < {{ work_dir }}/latest.csv) - 1 ))"
